@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "VibeIQ"
-include(":main", ":primary")
+include(":main", ":primary", ":listener")
