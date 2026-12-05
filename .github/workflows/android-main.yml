@@ -14,21 +14,22 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      - name: Write google-services.json
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Write Firebase configuration
         env:
           GOOGLE_SERVICES_MAIN: ${{ secrets.GOOGLE_SERVICES_MAIN }}
         run: |
           test -n "$GOOGLE_SERVICES_MAIN"
+          mkdir -p android/main
           printf '%s' "$GOOGLE_SERVICES_MAIN" > android/main/google-services.json
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Build Main APK
         working-directory: android
-        run: ./gradlew :main:assembleDebug
+        run: gradle :main:assembleDebug
 
       - name: Upload Main APK
         uses: actions/upload-artifact@v4
