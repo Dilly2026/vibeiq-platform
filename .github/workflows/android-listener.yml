@@ -2,22 +2,24 @@ name: Build VibeIQ Listener
 
 on:
   workflow_dispatch:
+  push:
+    branches: [copilot/backend-health-check]
+    paths:
+      - 'android/listener/**'
+      - '.github/workflows/android-listener.yml'
 
 jobs:
-  build:
+  build-listener:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-
       - name: Write Firebase configuration
         env:
           GOOGLE_SERVICES_LISTENER: ${{ secrets.GOOGLE_SERVICES_LISTENER }}
@@ -25,11 +27,9 @@ jobs:
           test -n "$GOOGLE_SERVICES_LISTENER"
           mkdir -p android/listener
           printf '%s' "$GOOGLE_SERVICES_LISTENER" > android/listener/google-services.json
-
       - name: Build Listener APK
         working-directory: android
         run: gradle :listener:assembleDebug
-
       - name: Upload Listener APK
         uses: actions/upload-artifact@v4
         with:
