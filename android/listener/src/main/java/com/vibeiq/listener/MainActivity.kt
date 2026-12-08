@@ -1,12 +1,18 @@
 package com.vibeiq.listener
 
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.widget.*
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.remoteconfig.FirebaseRemoteConfig
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -29,10 +35,25 @@ class MainActivity : Activity() {
         root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xfff4f6fa.toInt()) }
         status = TextView(this).apply { textSize = 17f; setPadding(24,24,24,24) }
         root.addView(status); setContentView(root)
+        requestNotificationPermission()
+        createNotificationChannel()
         FirebaseRemoteConfig.getInstance().setDefaultsAsync(mapOf("backend_base_url" to ""))
         FirebaseRemoteConfig.getInstance().fetchAndActivate().addOnCompleteListener(this) {
             baseUrl = FirebaseRemoteConfig.getInstance().getString("backend_base_url").trim().trimEnd('/')
-            if (baseUrl.startsWith("https://")) showAuth() else status.text = "Missing or invalid backend_base_url"
+            if (baseUrl.startsWith("https://")) showAuth() else statusText("Missing or invalid backend_base_url")
+        }
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = NotificationChannel("vibeiq_commands", "VibeIQ commands", NotificationManager.IMPORTANCE_HIGH)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
     }
 
@@ -57,15 +78,28 @@ class MainActivity : Activity() {
             .put("model", android.os.Build.MODEL).put("android_version", android.os.Build.VERSION.RELEASE)
             .put("app_version", packageManager.getPackageInfo(packageName,0).versionName)
             .put("version_code", packageManager.getPackageInfo(packageName,0).longVersionCode)
-        api("POST", "/api/v1/devices/register", register) { ok, _, error ->
-            if (!ok) statusText(error ?: "Registration failed") else { statusText("Listener active\nUID: $deviceUid"); pollLoop.run() }
+        api("/api/v1/devices/register", register) { ok, _, error ->
+            if (!ok) statusText(error ?: "Registration failed") else {
+                registerFcmToken()
+                statusText("Listener active\nUID: $deviceUid")
+                pollLoop.run()
+            }
+        }
+    }
+
+    private fun registerFcmToken() {
+        FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
+            val token = task.result ?: return@addOnCompleteListener
+            api("/api/v1/devices/push-token", JSONObject().put("device_uid", deviceUid).put("fcm_token", token)) { ok, _, error ->
+                if (!ok) statusText("Listener active, push token failed: ${error ?: "unknown error"}")
+            }
         }
     }
 
     private val pollLoop = object : Runnable { override fun run() { heartbeat(); handler.postDelayed(this, 30_000) } }
 
     private fun heartbeat() {
-        api("POST", "/api/v1/devices/heartbeat", JSONObject().put("device_uid", deviceUid)) { ok, _, error ->
+        api("/api/v1/devices/heartbeat", JSONObject().put("device_uid", deviceUid)) { ok, _, error ->
             statusText(if (ok) "Listener online\nUID: $deviceUid" else "Offline: ${error ?: "heartbeat failed"}\nUID: $deviceUid")
             if (ok) pollCommands()
         }
@@ -74,20 +108,21 @@ class MainActivity : Activity() {
     private fun pollCommands() {
         auth.currentUser?.getIdToken(false)?.addOnCompleteListener(this) { task ->
             val token = task.result?.token ?: return@addOnCompleteListener
-            val request = Request.Builder().url((baseUrl + "/api/v1/device-commands/poll?device_uid=" + java.net.URLEncoder.encode(deviceUid, "UTF-8")).toHttpUrl())
-                .header("Authorization", "Bearer $token").get().build()
+            val url = baseUrl + "/api/v1/device-commands/poll?device_uid=" + java.net.URLEncoder.encode(deviceUid, "UTF-8")
+            val request = Request.Builder().url(url).header("Authorization", "Bearer $token").get().build()
             http.newCall(request).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) = Unit
                 override fun onResponse(call: Call, response: Response) {
-                    val body = response.body?.string().orEmpty(); response.close()
+                    val text = response.body?.string().orEmpty(); response.close()
                     if (!response.isSuccessful) return
-                    val data = try { JSONObject(body) } catch (_: Exception) { return }
-                    val items = data.optJSONArray("items") ?: return
+                    val items = try { JSONObject(text).optJSONArray("items") } catch (_: Exception) { null } ?: return
                     for (i in 0 until items.length()) {
                         val command = items.optJSONObject(i) ?: continue
-                        ack(command.optString("id"), "executing", null)
-                        runOnUiThread { statusText("Executing ${command.optString("command_type")}\nUID: $deviceUid") }
-                        ack(command.optString("id"), "executed", JSONObject().put("app", "listener"))
+                        val id = command.optString("id")
+                        ack(id, "executing", null)
+                        val type = command.optString("command_type")
+                        if (type == "status" || type == "heartbeat") ack(id, "executed", JSONObject().put("app", "listener").put("command_type", type))
+                        else ack(id, "failed", JSONObject().put("app", "listener").put("reason", "unsupported_command_type").put("command_type", type))
                     }
                 }
             })
@@ -97,18 +132,17 @@ class MainActivity : Activity() {
     private fun ack(id: String, state: String, result: JSONObject?) {
         val body = JSONObject().put("command_id", id).put("status", state)
         if (result != null) body.put("result", result)
-        api("POST", "/api/v1/device-commands/ack", body) { _,_,_ -> }
+        api("/api/v1/device-commands/ack", body) { _,_,_ -> }
     }
 
-    private fun api(method: String, path: String, body: JSONObject, callback: (Boolean, JSONObject?, String?) -> Unit) {
+    private fun api(path: String, body: JSONObject, callback: (Boolean, JSONObject?, String?) -> Unit) {
         val user = auth.currentUser ?: return callback(false, null, "Please sign in")
         if (baseUrl.isBlank()) return callback(false, null, "Backend URL missing")
         user.getIdToken(false).addOnCompleteListener(this) { task ->
             val token = task.result?.token
             if (!task.isSuccessful || token.isNullOrBlank()) { callback(false, null, "Firebase token unavailable"); return@addOnCompleteListener }
-            val media = "application/json; charset=utf-8".toMediaType()
-            val request = Request.Builder().url((baseUrl + path).toHttpUrl()).header("Authorization", "Bearer $token")
-                .post(body.toString().toRequestBody(media)).build()
+            val request = Request.Builder().url(baseUrl + path).header("Authorization", "Bearer $token")
+                .post(body.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
             http.newCall(request).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) { runOnUiThread { callback(false, null, e.localizedMessage) } }
                 override fun onResponse(call: Call, response: Response) {
